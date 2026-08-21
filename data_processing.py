@@ -9,6 +9,7 @@ Import a função principal:  process(file) -> (metrics, issues)
 """
 import numpy as np
 import pandas as pd
+from dateutil.relativedelta import relativedelta
 
 COLS = [
     "codigo", "nome", "equip", "contrato", "inicio", "fim", "venc", "venc_real",
@@ -27,8 +28,17 @@ AGING_LABELS = {
     "DE 151 À 180 DIAS": "151–180 dias", ">180 DIAS": "180+ dias",
 }
 
-AR_STATUS = ["ATIVO", "BLOQUEADO", "DISTRATO"]           # entra no Contas a Receber
+AR_STATUS = ["ATIVO", "BLOQUEADO", "DISTRATO", "JURÍDICO"]  # entra no Contas a Receber
 NON_AR_STATUS = ["PROJETO HITECH", "EQUIPAMENTO NÃO FATURADO"]  # excluído da apresentação
+STATUS_PARCELA_JURIDICO = "COBRANÇA PARALIZADA - JURÍDICO"  # status da parcela para contratos em fase jurídica
+
+
+def _key(v):
+    """Converte para int quando possível; mantém como string caso o valor do contrato seja malformado."""
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return str(v)
 
 
 def _to_num(x):
@@ -52,6 +62,11 @@ def _load_raw(file) -> pd.DataFrame:
         )
     df = df.iloc[:, : len(COLS)]
     df.columns = COLS
+    # ignora linhas totalmente vazias e linhas sem nenhuma identificação de cliente/contrato
+    # (ex.: linhas em branco deixadas no fim da planilha por formatação do Excel)
+    df = df.dropna(how="all")
+    df = df[~(df["codigo"].isna() & df["contrato"].isna())]
+    df = df.reset_index(drop=True)
     return df
 
 
@@ -65,6 +80,9 @@ def _clean(df: pd.DataFrame) -> pd.DataFrame:
     df["status_contrato_norm"] = df["status_contrato"].astype(str).str.upper().str.strip()
     df["status_contrato_norm"] = df["status_contrato_norm"].replace("NAN", np.nan)
     df["status_norm"] = df["status"].astype(str).str.upper().str.strip()
+    # DATA DA COBRANÇA às vezes vem como texto (ex.: "14.08.2026" em vez de data real) —
+    # convertida à parte para uso seguro em comparações/agregações (dd/mm/aaaa e dd.mm.aaaa)
+    df["data_cobranca_dt"] = pd.to_datetime(df["data_cobranca"], errors="coerce", dayfirst=True)
     return df
 
 
@@ -87,13 +105,17 @@ def _build_metrics(df: pd.DataFrame, data_base: str) -> dict:
     valor_pago = ar["valor_pago_n"].sum()
     saldo_a_vencer = ar.loc[ar["status_norm"] == "À VENCER", "saldo_n"].sum()
     saldo_vencido = ar.loc[ar["status_norm"] == "VENCIDO", "saldo_n"].sum()
-    saldo_aberto = saldo_a_vencer + saldo_vencido
-    pct_inadimplencia = (saldo_vencido / saldo_aberto * 100) if saldo_aberto else 0.0
+    saldo_juridico = ar.loc[ar["status_norm"] == STATUS_PARCELA_JURIDICO, "saldo_n"].sum()
+    saldo_aberto = saldo_a_vencer + saldo_vencido + saldo_juridico
+    # inadimplência = vencido + jurídico (cobrança paralisada também é inadimplência, só que em fase judicial)
+    pct_inadimplencia = ((saldo_vencido + saldo_juridico) / saldo_aberto * 100) if saldo_aberto else 0.0
 
     contratos_a_vencer = ar.loc[ar["status_norm"] == "À VENCER", "contrato"].nunique()
     contratos_vencido = ar.loc[ar["status_norm"] == "VENCIDO", "contrato"].nunique()
+    contratos_juridico = ar.loc[ar["status_norm"] == STATUS_PARCELA_JURIDICO, "contrato"].nunique()
     parcelas_a_vencer = int((ar["status_norm"] == "À VENCER").sum())
     parcelas_vencido = int((ar["status_norm"] == "VENCIDO").sum())
+    parcelas_juridico = int((ar["status_norm"] == STATUS_PARCELA_JURIDICO).sum())
 
     parcelas_pagas = ar[ar["status_norm"] == "PAGO"]
 
@@ -101,6 +123,8 @@ def _build_metrics(df: pd.DataFrame, data_base: str) -> dict:
         {"nome": "À vencer", "saldo": saldo_a_vencer, "parcelas": parcelas_a_vencer, "contratos": contratos_a_vencer},
         {"nome": "Vencido", "saldo": saldo_vencido, "parcelas": parcelas_vencido, "contratos": contratos_vencido},
     ]
+    if parcelas_juridico:
+        status_parcela.append({"nome": "Jurídico", "saldo": saldo_juridico, "parcelas": parcelas_juridico, "contratos": contratos_juridico})
 
     status_contrato = []
     defs = {
@@ -110,26 +134,34 @@ def _build_metrics(df: pd.DataFrame, data_base: str) -> dict:
                       "Compõe o Contas a Receber; requer ação de cobrança/jurídica."),
         "DISTRATO": ("Contrato encerrado antecipadamente (rescisão).",
                      "Compõe o Contas a Receber apenas o saldo residual pactuado."),
+        "JURÍDICO": ("Cobrança administrativa paralisada — contrato em fase de cobrança judicial.",
+                     "Compõe o Contas a Receber; acompanhamento via processo jurídico, fora do fluxo normal de cobrança."),
     }
     for st in AR_STATUS:
         qtd = int(status_counts.get(st, 0))
+        if qtd == 0:
+            continue  # não exibe categorias sem nenhum contrato nesta base (ex.: Jurídico ainda não usado)
         d, t = defs[st]
         status_contrato.append({"nome": st.capitalize(), "qtd": qtd, "definicao": d, "tratamento": t})
 
-    # aging (apenas parcelas vencidas dentro do universo AR)
+    # aging (apenas parcelas vencidas dentro do universo AR) — já com cobertura de cobrança por faixa
     vencido = ar[ar["status_norm"] == "VENCIDO"].copy()
+    vencido["tem_cobranca"] = vencido["ativ_cobranca"].notna()
     aging_rows = []
     for key in AGING_ORDER:
         sub = vencido[vencido["aging"] == key]
+        n_com_cobranca = int(sub["tem_cobranca"].sum())
         aging_rows.append({
             "nome": AGING_LABELS[key],
             "saldo": sub["saldo_n"].sum(),
             "parcelas": len(sub),
             "contratos": sub["contrato"].nunique(),
+            "parcelas_com_cobranca": n_com_cobranca,
+            "pct_cobertura": (n_com_cobranca / len(sub) * 100) if len(sub) else 0.0,
+            "saldo_sem_cobranca": float(sub.loc[~sub["tem_cobranca"], "saldo_n"].sum()),
         })
 
     # cobertura de cobrança (nível contrato / parcela / cliente)
-    vencido["tem_cobranca"] = vencido["ativ_cobranca"].notna()
 
     def _classify(g):
         if g["tem_cobranca"].all():
@@ -171,7 +203,7 @@ def _build_metrics(df: pd.DataFrame, data_base: str) -> dict:
         max_atraso=("dias_atraso_n", "max"),
         tem_cob=("ativ_cobranca", lambda x: x.notna().any()),
         all_cob=("ativ_cobranca", lambda x: x.notna().all()),
-        ult_data=("data_cobranca", "max"),
+        ult_data=("data_cobranca_dt", "max"),
     ).sort_values("saldo", ascending=False).head(10)
 
     top_clientes = []
@@ -201,10 +233,12 @@ def _build_metrics(df: pd.DataFrame, data_base: str) -> dict:
         "valor_pago": valor_pago,
         "saldo_a_vencer": saldo_a_vencer,
         "saldo_vencido": saldo_vencido,
+        "saldo_juridico": saldo_juridico,
         "saldo_aberto": saldo_aberto,
         "pct_inadimplencia": pct_inadimplencia,
         "contratos_a_vencer": contratos_a_vencer,
         "contratos_vencido": contratos_vencido,
+        "contratos_juridico": contratos_juridico,
         "status_parcela": status_parcela,
         "parcelas_pagas": len(parcelas_pagas),
         "contratos_pagas": parcelas_pagas["contrato"].nunique(),
@@ -225,14 +259,17 @@ def _build_issues(df: pd.DataFrame) -> dict:
     # 1. Contrato+parcela duplicados
     dupe_counts = df.groupby(["contrato", "parcela"]).size()
     dupe = dupe_counts[dupe_counts > 1]
-    contratos_dup = sorted({c for c, p in dupe.index})
+    contratos_dup = sorted({_key(c) for c, p in dupe.index})
     extra_saldo = 0.0
+    detalhes_dup = []
     for (c, p), n in dupe.items():
         vals = pd.to_numeric(df[(df["contrato"] == c) & (df["parcela"] == p)]["saldo"], errors="coerce")
         extra_saldo += vals.iloc[1:].sum()
+        detalhes_dup.append({"contrato": _key(c), "parcela": _key(p), "ocorrencias": int(n)})
     issues["duplicados"] = {
         "linhas_extras": int(dupe.sum() - len(dupe)),
         "contratos": contratos_dup,
+        "detalhes": detalhes_dup,
         "saldo_duplicado": float(extra_saldo),
     }
 
@@ -248,18 +285,17 @@ def _build_issues(df: pd.DataFrame) -> dict:
     }
 
     # 3. Buracos na sequência de parcelas
-    def _gaps(g):
+    gaps_dict = {}
+    for contrato, g in df.groupby("contrato"):
         parcelas = sorted(g["parcela_n"].dropna().unique())
         if not parcelas:
-            return None
+            continue
         expected = set(range(int(min(parcelas)), int(max(parcelas)) + 1))
         missing = expected - set(int(p) for p in parcelas)
-        return missing if missing else None
+        if missing:
+            gaps_dict[_key(contrato)] = sorted(missing)
 
-    gaps = df.groupby("contrato").apply(_gaps, include_groups=False).dropna()
-    issues["buracos_parcela"] = {
-        "contratos": {int(c): sorted(v) for c, v in gaps.items()},
-    }
+    issues["buracos_parcela"] = {"contratos": gaps_dict}
 
     # 4. valor_nf gravado como texto
     txt_valor = df[df["valor_nf"].apply(lambda x: isinstance(x, str))]
@@ -334,6 +370,76 @@ def _build_issues(df: pd.DataFrame) -> dict:
         "contratos_a_vencer_ja_vencido": a_vencer_vencido["contrato"].nunique(),
         "vencido_no_futuro": len(vencido_futuro),
     }
+
+    # 13. Número de contrato malformado (não numérico, ex.: "240/241")
+    contrato_malformado = sorted({
+        str(c) for c in df["contrato"].unique()
+        if not (isinstance(c, (int, float, np.integer, np.floating)) and not pd.isna(c))
+    })
+    issues["contrato_malformado"] = {"valores": contrato_malformado}
+
+    # 13b. DATA DA COBRANÇA gravada como texto em formato não padrão (ex.: "14.08.2026" com ponto)
+    data_cob_texto = df[df["data_cobranca"].apply(lambda x: isinstance(x, str))]
+    issues["data_cobranca_texto"] = {
+        "linhas": data_cob_texto[["codigo", "contrato", "parcela", "data_cobranca"]].to_dict("records"),
+    }
+
+    # 14. Vencimento das parcelas que não seguem intervalo de ~30 em 30 dias
+    # (analisa a partir da parcela 3 em diante, conforme solicitado — as entradas/primeiras
+    # parcelas costumam ter espaçamento diferente por natureza do negócio; saltos que envolvem
+    # uma parcela já PAGA são desconsiderados, pois a data pode ter sido ajustada na quitação;
+    # tolerância de ±15 dias em torno do intervalo esperado de 30 dias)
+    def _checar_vencimento_nao_mensal(coluna_data: str, rotulo_coluna: str, parcela_minima: int = 3,
+                                       tolerancia_dias: int = 15, intervalo_esperado_dias: int = 30) -> dict:
+        venc_dt = pd.to_datetime(df[coluna_data], errors="coerce", dayfirst=True)
+        tmp = df.assign(venc_dt=venc_dt)
+        contratos_irregulares = {}
+        total_saltos_irregulares = 0
+        datas_identicas = {}
+        for contrato, g in tmp.groupby("contrato"):
+            g = g.dropna(subset=["venc_dt", "parcela_n"]).sort_values("parcela_n")
+            g = g[g["parcela_n"] >= parcela_minima]
+            if len(g) < 2:
+                continue
+            datas = g["venc_dt"].tolist()
+            parcelas = g["parcela_n"].tolist()
+            status_seq = g["status_norm"].tolist()
+            saltos = []
+            n_identicas = 0
+            for i in range(1, len(datas)):
+                if status_seq[i - 1] == "PAGO" or status_seq[i] == "PAGO":
+                    continue  # desconsidera saltos que envolvem parcela já paga
+                anterior, atual = datas[i - 1], datas[i]
+                if anterior == atual:
+                    n_identicas += 1
+                intervalo_real = (atual - anterior).days
+                diff_dias = intervalo_real - intervalo_esperado_dias
+                if abs(diff_dias) > tolerancia_dias:
+                    saltos.append({
+                        "de_parcela": int(parcelas[i - 1]),
+                        "para_parcela": int(parcelas[i]),
+                        "data_anterior": anterior.strftime("%d/%m/%Y"),
+                        "data_atual": atual.strftime("%d/%m/%Y"),
+                        "dias_intervalo_real": intervalo_real,
+                        "diferenca_do_esperado_dias": diff_dias,
+                    })
+            if saltos:
+                contratos_irregulares[_key(contrato)] = saltos
+                total_saltos_irregulares += len(saltos)
+            if n_identicas > 0:
+                datas_identicas[_key(contrato)] = n_identicas
+
+        return {
+            "coluna_usada": rotulo_coluna,
+            "parcela_minima_analisada": parcela_minima,
+            "contratos": contratos_irregulares,
+            "total_contratos": len(contratos_irregulares),
+            "total_saltos": total_saltos_irregulares,
+            "contratos_datas_identicas": datas_identicas,
+        }
+
+    issues["vencimento_nao_mensal"] = _checar_vencimento_nao_mensal("venc", "VENCIMENTO")
+    issues["vencimento_real_nao_mensal"] = _checar_vencimento_nao_mensal("venc_real", "VENCIMENTO REAL")
 
     return issues
 
