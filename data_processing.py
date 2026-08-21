@@ -107,8 +107,9 @@ def _build_metrics(df: pd.DataFrame, data_base: str) -> dict:
     saldo_vencido = ar.loc[ar["status_norm"] == "VENCIDO", "saldo_n"].sum()
     saldo_juridico = ar.loc[ar["status_norm"] == STATUS_PARCELA_JURIDICO, "saldo_n"].sum()
     saldo_aberto = saldo_a_vencer + saldo_vencido + saldo_juridico
-    # inadimplência = vencido + jurídico (cobrança paralisada também é inadimplência, só que em fase judicial)
-    pct_inadimplencia = ((saldo_vencido + saldo_juridico) / saldo_aberto * 100) if saldo_aberto else 0.0
+    # % de inadimplência considera apenas o fluxo normal de cobrança (a vencer/vencido);
+    # Jurídico é tratado à parte — cobrança administrativa paralisada, fora desse indicador
+    pct_inadimplencia = (saldo_vencido / (saldo_a_vencer + saldo_vencido) * 100) if (saldo_a_vencer + saldo_vencido) else 0.0
 
     contratos_a_vencer = ar.loc[ar["status_norm"] == "À VENCER", "contrato"].nunique()
     contratos_vencido = ar.loc[ar["status_norm"] == "VENCIDO", "contrato"].nunique()

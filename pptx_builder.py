@@ -167,7 +167,7 @@ def build_main_pptx(metrics: dict) -> BytesIO:
     row1 = [
         ("VALOR TOTAL FATURADO", metrics["valor_faturado"], "", PALE, DARKTEXT, MUTED),
         ("VALOR PAGO", metrics["valor_pago"], f"{_fmt_pct(metrics['valor_pago']/metrics['valor_faturado']*100)} do faturado", NAVY, WHITE, ICE),
-        ("SALDO EM ABERTO", metrics["saldo_aberto"], "a vencer + vencido", PALE, DARKTEXT, MUTED),
+        ("SALDO EM ABERTO", metrics["saldo_aberto"], "a vencer + vencido + jurídico" if metrics.get("saldo_juridico") else "a vencer + vencido", PALE, DARKTEXT, MUTED),
     ]
     for i, (label, value, sub, bg, txt_color, sub_color) in enumerate(row1):
         x = start_x + i * (card_w + gap)
@@ -178,33 +178,37 @@ def build_main_pptx(metrics: dict) -> BytesIO:
             _textbox(s, x + 0.28, card_y + 1.45, card_w - 0.56, 0.35, sub, size=10.5, color=sub_color)
 
     card_y2 = card_y + card_h + 0.3
-    saldo_inadimplencia_total = metrics["saldo_vencido"] + metrics.get("saldo_juridico", 0.0)
-    contratos_inadimplencia_total = metrics["contratos_vencido"] + metrics.get("contratos_juridico", 0)
-    label_vencido = "SALDO VENCIDO + JURÍDICO (INADIMPLÊNCIA)" if metrics.get("saldo_juridico") else "SALDO VENCIDO (INADIMPLÊNCIA)"
     row2 = [
         ("SALDO A VENCER", metrics["saldo_a_vencer"], f"{_fmt_int(metrics['contratos_a_vencer'])} contratos", NAVY, WHITE, ICE),
-        (label_vencido, saldo_inadimplencia_total, f"{_fmt_int(contratos_inadimplencia_total)} contratos", RED, WHITE, RGBColor(0xF5, 0xC6, 0xC0)),
-        ("% DE INADIMPLÊNCIA", None, "(vencido + jurídico) ÷ saldo em aberto", AMBER, NAVY, RGBColor(0x6B, 0x4E, 0x12)),
+        ("SALDO VENCIDO (INADIMPLÊNCIA)", metrics["saldo_vencido"], f"{_fmt_int(metrics['contratos_vencido'])} contratos", RED, WHITE, RGBColor(0xF5, 0xC6, 0xC0)),
+        ("% DE INADIMPLÊNCIA", None, "saldo vencido ÷ (a vencer + vencido)", AMBER, NAVY, RGBColor(0x6B, 0x4E, 0x12)),
     ]
     for i, (label, value, sub, bg, txt_color, sub_color) in enumerate(row2):
         x = start_x + i * (card_w + gap)
         _rect(s, x, card_y2, card_w, card_h, bg, radius=True)
-        _textbox(s, x + 0.28, card_y2 + 0.2, card_w - 0.56, 0.5, label, size=9.5 if "JURÍDICO" in label else 10.5, bold=True, color=sub_color, spacing=0.5)
+        _textbox(s, x + 0.28, card_y2 + 0.2, card_w - 0.56, 0.5, label, size=10.5, bold=True, color=sub_color, spacing=0.5)
         val_text = _fmt_pct(metrics['pct_inadimplencia'], 2) if value is None else _fmt_money(value)
         _textbox(s, x + 0.25, card_y2 + 0.78, card_w - 0.5, 0.62, val_text, size=26 if value is None else 22, bold=True, color=txt_color, font="Cambria")
         _textbox(s, x + 0.28, card_y2 + 1.45, card_w - 0.56, 0.35, sub, size=10.5, color=sub_color)
 
-    nota_juridico = (
-        f" Inclui {_fmt_money(metrics['saldo_juridico'])} classificados como Jurídico (cobrança administrativa paralisada)."
-        if metrics.get("saldo_juridico") else ""
-    )
     _textbox(
-        s, start_x, card_y2 + card_h + 0.18, card_w * 3 + gap * 2, 0.55,
-        f"Saldo em aberto = Saldo a Vencer + Saldo Vencido{' + Saldo Jurídico' if metrics.get('saldo_juridico') else ''}. "
-        f"Data-base do cálculo de dias de atraso e % de inadimplência: {metrics['data_base']}.{nota_juridico} Projeto Hitech e Equipamento Não Faturado não fazem "
-        f"parte desta apresentação (controle operacional à parte).",
+        s, start_x, card_y2 + card_h + 0.16, card_w * 3 + gap * 2, 0.4,
+        f"Data-base do cálculo de dias de atraso e % de inadimplência: {metrics['data_base']}. Projeto Hitech e "
+        f"Equipamento Não Faturado não fazem parte desta apresentação (controle operacional à parte).",
         size=10, italic=True, color=MUTED,
     )
+
+    if metrics.get("saldo_juridico"):
+        jbox_y = card_y2 + card_h + 0.58
+        _rect(s, start_x, jbox_y, card_w * 3 + gap * 2, 0.95, JURIDICO_PALE, radius=True)
+        _rect(s, start_x, jbox_y, 0.1, 0.95, JURIDICO)
+        _textbox(s, start_x + 0.3, jbox_y + 0.13, 3.5, 0.3, "JURÍDICO — COBRANÇA PARALISADA", size=10.5, bold=True, color=JURIDICO, spacing=0.5)
+        _textbox(
+            s, start_x + 0.3, jbox_y + 0.45, card_w * 3 + gap * 2 - 0.6, 0.42,
+            f"{_fmt_money(metrics['saldo_juridico'])}  •  {_fmt_int(metrics['contratos_juridico'])} contrato(s)  —  "
+            f"não entra no cálculo de inadimplência; cobrança administrativa paralisada, em acompanhamento via processo judicial.",
+            size=11, bold=True, color=JURIDICO,
+        )
 
     # ---------- SLIDE 3: SALDO EM ABERTO POR STATUS ----------
     s = _blank_slide(pres, dark=False)
